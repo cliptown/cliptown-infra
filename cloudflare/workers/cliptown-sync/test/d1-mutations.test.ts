@@ -31,21 +31,26 @@ function atomic<T>(db: DatabaseSync, f: () => T): T {
     throw error;
   }
 }
+// Node's SQLite binding treats numbered placeholders as named parameters.
+// D1.bind supplies the same 1-based positions directly.
+function numbered(...values: (string | number)[]) {
+  return Object.fromEntries(values.map((value, i) => [`?${i + 1}`, value]));
+}
 function put(db: DatabaseSync, owner: string, id: string, digest: string, bytes: number, fail = false) {
   return atomic(db, () => {
-    db.prepare(RESERVE_UPLOAD).run(owner, id, bytes, digest, 1);
-    db.prepare(CHECK_OWNER).run(owner, 10);
+    db.prepare(RESERVE_UPLOAD).run(numbered(owner, id, bytes, digest, 1));
+    db.prepare(CHECK_OWNER).run(numbered(owner, 10));
     db.prepare(DELETE_CHUNKS).run(owner, id);
     db.prepare(INSERT_CHUNK).run(owner, id, fail ? -1 : 0, new Uint8Array(bytes));
-    db.prepare(UPSERT_CLIP).run(owner, id, digest, bytes, 1, 1);
+    db.prepare(UPSERT_CLIP).run(numbered(owner, id, digest, bytes, 1, 1));
     return db.prepare(READ_SEQ).get(owner, id)?.seq;
   });
 }
 function remove(db: DatabaseSync, owner: string, id: string) {
   return atomic(db, () => {
-    db.prepare(RESERVE_DELETE).run(owner, id);
-    db.prepare(CHECK_OWNER).run(owner, 10);
-    db.prepare(MARK_DELETE).run(owner, id);
+    db.prepare(RESERVE_DELETE).run(numbered(owner, id));
+    db.prepare(CHECK_OWNER).run(numbered(owner, 10));
+    db.prepare(MARK_DELETE).run(numbered(owner, id));
     db.prepare(DELETE_CHUNKS).run(owner, id);
   });
 }
