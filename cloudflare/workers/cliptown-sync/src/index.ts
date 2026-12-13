@@ -138,9 +138,9 @@ async function upload(env: Env, sql: Sql | null, owner: string, items: UploadIte
   const receipts: Receipt[] = [];
   for (const item of items) {
     const seq = await writeD1(env, owner, item);
-    const d1 = await readBackD1(env, owner, item.id, item.sha256);
-    const archived = sql ? await writeNeon(sql, owner, item) : false;
-    receipts.push({ id: item.id, sha256: item.sha256, d1, neon: archived, seq });
+    const archived = sql ? await writeNeon(sql, owner, item, seq) : false;
+    const d1 = await readBackD1(env, owner, item.id, item.sha256, seq);
+    receipts.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq });
   }
   return receipts;
 }
@@ -166,9 +166,13 @@ async function writeD1(env: Env, owner: string, item: UploadItem): Promise<numbe
 }
 
 /** A receipt only after the stored bytes hash back to the claimed digest. */
-async function readBackD1(env: Env, owner: string, id: string, sha256: string): Promise<boolean> {
+async function readBackD1(env: Env, owner: string, id: string, sha256: string, seq: number): Promise<boolean> {
   const data = await readChunks(env, owner, id);
-  return data !== null && sameHex(await sha256Hex(data), sha256);
+  if (data === null || !sameHex(await sha256Hex(data), sha256)) return false;
+  const row = await env.DB.prepare(
+    'SELECT seq, deleted, ciphertext_sha256 FROM clips WHERE owner_id = ? AND clip_id = ?',
+  ).bind(owner, id).first<{ seq: number; deleted: number; ciphertext_sha256: string }>();
+  return !!row && row.deleted === 0 && row.seq === seq && row.ciphertext_sha256 === sha256;
 }
 
 async function readChunks(env: Env, owner: string, id: string): Promise<Uint8Array | null> {
@@ -188,26 +192,46 @@ async function readChunks(env: Env, owner: string, id: string): Promise<Uint8Arr
   return concat(parts.map((p) => new Uint8Array(p.data)));
 }
 
-async function writeNeon(sql: Sql, owner: string, item: UploadItem): Promise<boolean> {
+/** Archive writes are monotonic per owner and clip. Tombstones retain their
+ * revision fence permanently until an independently certified compaction. */
+async function writeNeon(sql: Sql, owner: string, item: UploadItem, seq: number): Promise<boolean> {
   try {
     await sql`
-      INSERT INTO clip_archive (owner_id, clip_id, ciphertext_sha256, ciphertext, created_at)
-      VALUES (${owner}, ${item.id}, ${item.sha256}, ${item.data}, ${item.createdAt})
+      INSERT INTO clip_archive (owner_id, clip_id, ciphertext_sha256, ciphertext, created_at, source_seq, deleted)
+      VALUES (${owner}, ${item.id}, ${item.sha256}, ${item.data}, ${item.createdAt}, ${seq}, false)
       ON CONFLICT (owner_id, clip_id) DO UPDATE SET
         ciphertext_sha256 = EXCLUDED.ciphertext_sha256, ciphertext = EXCLUDED.ciphertext,
-        created_at = EXCLUDED.created_at, archived_at = now()`;
-    // Read back: the archive must hash to the claimed digest.
-    const rows = (await sql`
-      SELECT encode(sha256(ciphertext), 'hex') AS digest, ciphertext_sha256
-      FROM clip_archive WHERE owner_id = ${owner} AND clip_id = ${item.id}`) as {
-      digest: string;
-      ciphertext_sha256: string;
-    }[];
-    return rows.length === 1 && sameHex(rows[0].digest, item.sha256) && rows[0].ciphertext_sha256 === item.sha256;
-  } catch (error) {
-    console.error('neon write failed', error instanceof Error ? error.message : 'error');
+        created_at = EXCLUDED.created_at, source_seq = EXCLUDED.source_seq,
+        deleted = false, archived_at = now()
+      WHERE clip_archive.source_seq < EXCLUDED.source_seq
+         OR (clip_archive.source_seq = EXCLUDED.source_seq AND NOT clip_archive.deleted
+             AND clip_archive.ciphertext_sha256 = EXCLUDED.ciphertext_sha256
+             AND clip_archive.created_at = EXCLUDED.created_at)`;
+    return await readBackNeon(sql, owner, item.id, item.sha256, seq);
+  } catch {
+    console.error('neon write failed');
     return false;
   }
+}
+
+async function readBackNeon(sql: Sql, owner: string, id: string, digest: string, seq: number): Promise<boolean> {
+  const rows = (await sql`
+    SELECT encode(sha256(ciphertext), 'hex') AS digest, ciphertext_sha256
+    FROM clip_archive WHERE owner_id = ${owner} AND clip_id = ${id}
+      AND source_seq = ${seq} AND NOT deleted`) as { digest: string; ciphertext_sha256: string }[];
+  return rows.length === 1 && sameHex(rows[0].digest, digest) && rows[0].ciphertext_sha256 === digest;
+}
+
+async function tombstoneNeon(sql: Sql, owner: string, id: string, seq: number): Promise<number> {
+  const rows = (await sql`
+    INSERT INTO clip_archive (owner_id, clip_id, ciphertext_sha256, ciphertext, created_at, source_seq, deleted)
+    VALUES (${owner}, ${id}, repeat('0', 64), decode('', 'hex'), 0, ${seq}, true)
+    ON CONFLICT (owner_id, clip_id) DO UPDATE SET
+      ciphertext_sha256 = EXCLUDED.ciphertext_sha256, ciphertext = EXCLUDED.ciphertext,
+      created_at = 0, source_seq = EXCLUDED.source_seq, deleted = true, archived_at = now()
+    WHERE clip_archive.source_seq < EXCLUDED.source_seq
+    RETURNING clip_id`) as unknown[];
+  return rows.length;
 }
 
 async function pull(env: Env, owner: string, after: number, limit: number) {
@@ -255,36 +279,29 @@ async function verify(env: Env, sql: Sql | null, owner: string, items: { id: str
   const out = [];
   for (const item of items) {
     const row = await env.DB.prepare(
-      'SELECT ciphertext_sha256, deleted FROM clips WHERE owner_id = ? AND clip_id = ?',
-    )
-      .bind(owner, item.id)
-      .first<{ ciphertext_sha256: string; deleted: number }>();
-    const d1 = !!row && row.deleted === 0 && row.ciphertext_sha256 === item.sha256 &&
-      (await readBackD1(env, owner, item.id, item.sha256));
-    let archived = false;
-    if (sql) {
-      const rows = (await sql`
-        SELECT encode(sha256(ciphertext), 'hex') AS digest FROM clip_archive
-        WHERE owner_id = ${owner} AND clip_id = ${item.id}`) as { digest: string }[];
-      archived = rows.length === 1 && sameHex(rows[0].digest, item.sha256);
-    }
-    out.push({ id: item.id, sha256: item.sha256, d1, neon: archived });
+      'SELECT ciphertext_sha256, deleted, seq FROM clips WHERE owner_id = ? AND clip_id = ?',
+    ).bind(owner, item.id).first<{ ciphertext_sha256: string; deleted: number; seq: number }>();
+    const current = !!row && row.deleted === 0 && row.ciphertext_sha256 === item.sha256;
+    const archived = current && sql ? await readBackNeon(sql, owner, item.id, item.sha256, row.seq) : false;
+    const d1 = current && await readBackD1(env, owner, item.id, item.sha256, row.seq);
+    // These are revision-bound observations, not permanent deletion authority.
+    out.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq: current ? row.seq : null });
   }
   return out;
 }
 
 async function tombstone(env: Env, sql: Sql | null, owner: string, ids: string[]) {
   for (const id of ids) {
-    const results = await env.DB.batch([
+    const results = await env.DB.batch<{ seq: number }>([
       env.DB.prepare(RESERVE_DELETE).bind(owner, id),
       env.DB.prepare(CHECK_OWNER).bind(owner, MAX_OWNER_BYTES),
       env.DB.prepare(MARK_DELETE).bind(owner, id),
       env.DB.prepare(DELETE_CHUNKS).bind(owner, id),
+      env.DB.prepare('SELECT seq FROM clips WHERE owner_id = ? AND clip_id = ? AND deleted = 1').bind(owner, id),
     ]);
-    // Only a live-to-deleted transition refunds quota and allocates a sequence.
-    // Cross-provider deletion still requires revision fencing before production.
-    if (results[2].meta.changes > 0 && sql) {
-      await sql`DELETE FROM clip_archive WHERE owner_id = ${owner} AND clip_id = ${id}`;
+    const seq = results.at(-1)?.results?.[0]?.seq;
+    if (sql && typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0) {
+      await tombstoneNeon(sql, owner, id, seq);
     }
   }
 }
@@ -294,7 +311,7 @@ const RECONCILE_BATCH = 200;
 /**
  * D1 -> Neon convergence. Walks D1 by (owner, seq) from a cursor kept in
  * `sync_state`, compares each live clip's digest with the archive and
- * re-archives mismatches; removes archive rows of tombstoned clips. Bounded
+ * re-archives mismatches; publishes revision-fenced tombstones. Bounded
  * per run so one cron invocation stays within Worker limits.
  */
 export async function reconcile(env: Env): Promise<{ checked: number; repaired: number; removed: number }> {
@@ -316,17 +333,13 @@ export async function reconcile(env: Env): Promise<{ checked: number; repaired: 
   let removed = 0;
   for (const row of list) {
     if (row.deleted === 1) {
-      const gone = (await sql`DELETE FROM clip_archive WHERE owner_id = ${row.owner_id} AND clip_id = ${row.clip_id}
-        RETURNING clip_id`) as unknown[];
-      removed += gone.length;
+      removed += await tombstoneNeon(sql, row.owner_id, row.clip_id, row.seq);
       continue;
     }
-    const archived = (await sql`SELECT ciphertext_sha256 FROM clip_archive
-      WHERE owner_id = ${row.owner_id} AND clip_id = ${row.clip_id}`) as { ciphertext_sha256: string }[];
-    if (archived.length === 1 && archived[0].ciphertext_sha256 === row.ciphertext_sha256) continue;
+    if (await readBackNeon(sql, row.owner_id, row.clip_id, row.ciphertext_sha256, row.seq)) continue;
     const data = await readChunks(env, row.owner_id, row.clip_id);
     if (data === null || !sameHex(await sha256Hex(data), row.ciphertext_sha256)) continue;
-    if (await writeNeon(sql, row.owner_id, { id: row.clip_id, sha256: row.ciphertext_sha256, data, createdAt: row.created_at })) {
+    if (await writeNeon(sql, row.owner_id, { id: row.clip_id, sha256: row.ciphertext_sha256, data, createdAt: row.created_at }, row.seq)) {
       repaired += 1;
     }
   }

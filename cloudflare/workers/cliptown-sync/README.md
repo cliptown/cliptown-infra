@@ -19,8 +19,9 @@ the first request registers the secret's hash, later ones must match.
 
 - `PUT /v1/clips` `{items:[{id, sha256, data(base64 ciphertext), created_at}]}` →
   receipts `{id, sha256, d1, neon, seq}`. A receipt is `true` only after the
-  bytes were **read back and re-hashed** from that store. The app retires
-  items early only with both receipts, bound to the clip's content hash.
+  bytes were **read back and re-hashed** from that store. These are point-in-time, revision-bound observations, not deletion
+  authority. Local retirement must remain disabled until a separately
+  authenticated durable receipt contract and retention policy are qualified.
 - `GET /v1/clips?after=SEQ` → changes after a per-owner cursor (pull; includes tombstones).
 - `POST /v1/clips/verify` → which `(id, sha256)` D1 and Neon each hold.
 - `POST /v1/clips/delete` → tombstones in both stores.
@@ -31,7 +32,7 @@ Limits: 12 MiB per clip, 24 MiB per request, 2 GB per owner.
 ## Background convergence
 
 A cron trigger (`*/10` dev, `*/5` prod) walks D1 and re-archives any clip
-Neon lacks or holds differently (and drops archive rows of tombstoned clips),
+Neon lacks or holds differently (and publishes revision-fenced tombstones),
 so a write that reached D1 but not Neon converges. The app runs its own
 background job: SQLite → Worker (push, receipts) and Worker → feed (pull).
 
@@ -57,6 +58,20 @@ Before any deployment of this change, reconcile existing owner counters and
 maximum sequences against stored metadata in a quiescent maintenance window.
 Previously missed cursors may need a full resync. Cross-provider revision
 fencing and authenticated durable receipts remain separate production gates.
+
+## Neon archive revision fence
+
+Migration `0002_revision_fence.sql` introduces monotonic per-clip source
+sequences and persistent tombstones. Stop all old writers before migration;
+legacy rows at revision zero cannot satisfy a receipt. Never reset/reuse D1
+sequences or physically purge archive tombstones without a certified epoch
+and compaction protocol. Same-revision repair is allowed only for matching
+live metadata; older writes cannot replace newer rows. The reconciliation
+scan wraps and retries, but does not promise bounded convergence or cross-store
+atomicity. Verify the existing D1 counters and sequence history first.
+
+No migration or deployment is authorized by this source change. Require a
+disposable PostgreSQL test and D1/Neon canary before provider promotion.
 
 ## Open review items
 
