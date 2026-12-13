@@ -1,0 +1,38 @@
+# ClipTown sync: end-to-end-encrypted clip backup.
+# D1 is the primary cloud copy; Neon (Postgres) is the durable archive.
+# The Neon connection string is a Worker secret (never in this file):
+#   wrangler secret put NEON_DATABASE_URL --env dev
+name = "cliptown-sync"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[env.dev]
+name = "cliptown-sync-dev"
+vars = { ENVIRONMENT = "dev" }
+
+[env.dev.triggers]
+crons = ["*/10 * * * *"]
+
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "cliptown-dev"
+database_id = "d105c216-34da-48a0-9fd2-cec38c407d77"
+migrations_dir = "migrations/d1"
+
+[env.prod]
+name = "cliptown-sync"
+vars = { ENVIRONMENT = "prod" }
+
+[env.prod.triggers]
+crons = ["*/5 * * * *"]
+
+[[env.prod.d1_databases]]
+binding = "DB"
+database_name = "cliptown-prod"
+database_id = "c11ad772-249b-4799-a8eb-97d926390aed"
+migrations_dir = "migrations/d1"
