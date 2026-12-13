@@ -131,6 +131,8 @@ interface Receipt {
   d1: boolean;
   neon: boolean;
   seq: number;
+  receipt_kind: 'storage_observation_v1';
+  retirement_authorized: false;
 }
 
 async function upload(env: Env, sql: Sql | null, owner: string, items: UploadItem[]): Promise<Receipt[]> {
@@ -146,7 +148,8 @@ async function upload(env: Env, sql: Sql | null, owner: string, items: UploadIte
       ? await writeNeon(sql, owner, { ...item, createdAt: stored.created_at }, seq)
       : false;
     const d1 = await readBackD1(env, owner, item.id, item.sha256, seq);
-    receipts.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq });
+    receipts.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq,
+      receipt_kind: 'storage_observation_v1', retirement_authorized: false });
   }
   return receipts;
 }
@@ -291,7 +294,8 @@ async function verify(env: Env, sql: Sql | null, owner: string, items: { id: str
     const archived = current && sql ? await readBackNeon(sql, owner, item.id, item.sha256, row.seq) : false;
     const d1 = current && await readBackD1(env, owner, item.id, item.sha256, row.seq);
     // These are revision-bound observations, not permanent deletion authority.
-    out.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq: current ? row.seq : null });
+    out.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq: current ? row.seq : null,
+      receipt_kind: 'storage_observation_v1', retirement_authorized: false });
   }
   return out;
 }
