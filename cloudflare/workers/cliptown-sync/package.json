@@ -1,0 +1,21 @@
+{
+  "name": "cliptown-sync",
+  "private": true,
+  "type": "module",
+  "description": "ClipTown end-to-end-encrypted clip backup: Cloudflare D1 (primary) + Neon (archive)",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "dev": "wrangler dev --env dev",
+    "deploy:dev": "wrangler deploy --env dev",
+    "migrate:d1:dev": "wrangler d1 migrations apply cliptown-dev --remote --env dev"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251201.0",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.50.0"
+  }
+}
