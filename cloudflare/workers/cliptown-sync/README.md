@@ -45,6 +45,19 @@ npx wrangler secret put NEON_DATABASE_URL --env dev       # from the store, neve
 npx wrangler deploy --env dev
 ```
 
+## Local D1 transaction boundary
+
+Each clip mutation uses one D1 batch for sequence allocation, quota delta,
+chunks and metadata. Identical retries preserve their sequence, even at quota.
+The batch rolls back on invalid accounting or failed statements. Multi-item
+requests are not all-or-nothing. The SQLite reference tests execute the same
+SQL, not a live D1 service.
+
+Before any deployment of this change, reconcile existing owner counters and
+maximum sequences against stored metadata in a quiescent maintenance window.
+Previously missed cursors may need a full resync. Cross-provider revision
+fencing and authenticated durable receipts remain separate production gates.
+
 ## Open review items
 
 - Auth is capability-key (no human identity), outside the Shared Auth path in

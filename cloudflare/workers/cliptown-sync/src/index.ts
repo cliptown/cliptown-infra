@@ -1,5 +1,9 @@
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import {
+  RESERVE_UPLOAD, CHECK_OWNER, DELETE_CHUNKS, INSERT_CHUNK, UPSERT_CLIP,
+  READ_SEQ, RESERVE_DELETE, MARK_DELETE,
+} from './d1-mutations.ts';
+import {
   HttpError,
   MAX_OWNER_BYTES,
   MAX_PAGE_BYTES,
@@ -130,12 +134,7 @@ interface Receipt {
 }
 
 async function upload(env: Env, sql: Sql | null, owner: string, items: UploadItem[]): Promise<Receipt[]> {
-  const usage = await env.DB.prepare('SELECT bytes FROM owners WHERE owner_id = ?')
-    .bind(owner)
-    .first<{ bytes: number }>();
-  const incoming = items.reduce((n, item) => n + item.data.length, 0);
-  if ((usage?.bytes ?? 0) + incoming > MAX_OWNER_BYTES) throw new HttpError(507, 'storage quota exceeded');
-
+  // Each clip commits independently; a failed request may have committed an earlier item.
   const receipts: Receipt[] = [];
   for (const item of items) {
     const seq = await writeD1(env, owner, item);
@@ -147,42 +146,22 @@ async function upload(env: Env, sql: Sql | null, owner: string, items: UploadIte
 }
 
 async function writeD1(env: Env, owner: string, item: UploadItem): Promise<number> {
-  const existing = await env.DB.prepare(
-    'SELECT ciphertext_sha256, ciphertext_bytes, deleted, seq FROM clips WHERE owner_id = ? AND clip_id = ?',
-  )
-    .bind(owner, item.id)
-    .first<{ ciphertext_sha256: string; ciphertext_bytes: number; deleted: number; seq: number }>();
-  if (existing && existing.deleted === 0 && existing.ciphertext_sha256 === item.sha256) {
-    return existing.seq; // idempotent re-upload
-  }
-  const next = await env.DB.prepare('UPDATE owners SET seq = seq + 1 WHERE owner_id = ? RETURNING seq')
-    .bind(owner)
-    .first<{ seq: number }>();
-  const seq = next!.seq;
   const parts = chunk(item.data);
-  const previousBytes = existing && existing.deleted === 0 ? existing.ciphertext_bytes : 0;
   const statements = [
-    env.DB.prepare('DELETE FROM chunks WHERE owner_id = ? AND clip_id = ?').bind(owner, item.id),
-    ...parts.map((part, idx) =>
-      env.DB.prepare('INSERT INTO chunks (owner_id, clip_id, idx, data) VALUES (?, ?, ?, ?)').bind(
-        owner,
-        item.id,
-        idx,
-        part,
-      ),
-    ),
-    env.DB.prepare(
-      `INSERT INTO clips (owner_id, clip_id, ciphertext_sha256, ciphertext_bytes, chunk_count, seq, created_at, deleted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-       ON CONFLICT (owner_id, clip_id) DO UPDATE SET
-         ciphertext_sha256 = excluded.ciphertext_sha256, ciphertext_bytes = excluded.ciphertext_bytes,
-         chunk_count = excluded.chunk_count, seq = excluded.seq, created_at = excluded.created_at, deleted = 0`,
-    ).bind(owner, item.id, item.sha256, item.data.length, parts.length, seq, item.createdAt),
-    env.DB.prepare(
-      'UPDATE owners SET bytes = bytes + ?, items = items + ? WHERE owner_id = ?',
-    ).bind(item.data.length - previousBytes, existing && existing.deleted === 0 ? 0 : 1, owner),
+    env.DB.prepare(RESERVE_UPLOAD).bind(owner, item.id, item.data.length, item.sha256, parts.length),
+    env.DB.prepare(CHECK_OWNER).bind(owner, MAX_OWNER_BYTES),
+    env.DB.prepare(DELETE_CHUNKS).bind(owner, item.id),
+    ...parts.map((part, idx) => env.DB.prepare(INSERT_CHUNK).bind(owner, item.id, idx, part)),
+    env.DB.prepare(UPSERT_CLIP).bind(owner, item.id, item.sha256, item.data.length, parts.length, item.createdAt),
+    env.DB.prepare(READ_SEQ).bind(owner, item.id),
   ];
-  await env.DB.batch(statements); // one transaction
+  // D1 commits sequence, exact replacement delta, chunks and metadata together.
+  // Identical re-uploads preserve sequence and counters, including at quota.
+  const results = await env.DB.batch<{ seq: number }>(statements);
+  const seq = results.at(-1)?.results?.[0]?.seq;
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) {
+    throw new HttpError(503, 'clip commit unavailable');
+  }
   return seq;
 }
 
@@ -296,26 +275,17 @@ async function verify(env: Env, sql: Sql | null, owner: string, items: { id: str
 
 async function tombstone(env: Env, sql: Sql | null, owner: string, ids: string[]) {
   for (const id of ids) {
-    const existing = await env.DB.prepare(
-      'SELECT ciphertext_bytes, deleted FROM clips WHERE owner_id = ? AND clip_id = ?',
-    )
-      .bind(owner, id)
-      .first<{ ciphertext_bytes: number; deleted: number }>();
-    if (!existing || existing.deleted === 1) continue;
-    const next = await env.DB.prepare('UPDATE owners SET seq = seq + 1 WHERE owner_id = ? RETURNING seq')
-      .bind(owner)
-      .first<{ seq: number }>();
-    await env.DB.batch([
-      env.DB.prepare('DELETE FROM chunks WHERE owner_id = ? AND clip_id = ?').bind(owner, id),
-      env.DB.prepare(
-        'UPDATE clips SET deleted = 1, chunk_count = 0, ciphertext_bytes = 0, seq = ? WHERE owner_id = ? AND clip_id = ?',
-      ).bind(next!.seq, owner, id),
-      env.DB.prepare('UPDATE owners SET bytes = bytes - ?, items = items - 1 WHERE owner_id = ?').bind(
-        existing.ciphertext_bytes,
-        owner,
-      ),
+    const results = await env.DB.batch([
+      env.DB.prepare(RESERVE_DELETE).bind(owner, id),
+      env.DB.prepare(CHECK_OWNER).bind(owner, MAX_OWNER_BYTES),
+      env.DB.prepare(MARK_DELETE).bind(owner, id),
+      env.DB.prepare(DELETE_CHUNKS).bind(owner, id),
     ]);
-    if (sql) await sql`DELETE FROM clip_archive WHERE owner_id = ${owner} AND clip_id = ${id}`;
+    // Only a live-to-deleted transition refunds quota and allocates a sequence.
+    // Cross-provider deletion still requires revision fencing before production.
+    if (results[2].meta.changes > 0 && sql) {
+      await sql`DELETE FROM clip_archive WHERE owner_id = ${owner} AND clip_id = ${id}`;
+    }
   }
 }
 
