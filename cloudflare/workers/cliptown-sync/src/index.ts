@@ -138,7 +138,13 @@ async function upload(env: Env, sql: Sql | null, owner: string, items: UploadIte
   const receipts: Receipt[] = [];
   for (const item of items) {
     const seq = await writeD1(env, owner, item);
-    const archived = sql ? await writeNeon(sql, owner, item, seq) : false;
+    // Idempotent retries use the stored creation timestamp, not new caller metadata.
+    const stored = await env.DB.prepare(
+      'SELECT created_at FROM clips WHERE owner_id = ? AND clip_id = ? AND seq = ? AND deleted = 0 AND ciphertext_sha256 = ?',
+    ).bind(owner, item.id, seq, item.sha256).first<{ created_at: number }>();
+    const archived = sql && stored
+      ? await writeNeon(sql, owner, { ...item, createdAt: stored.created_at }, seq)
+      : false;
     const d1 = await readBackD1(env, owner, item.id, item.sha256, seq);
     receipts.push({ id: item.id, sha256: item.sha256, d1, neon: archived && d1, seq });
   }
