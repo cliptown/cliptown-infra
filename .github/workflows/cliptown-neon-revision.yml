@@ -5,6 +5,7 @@ on:
       - 'cloudflare/workers/cliptown-sync/src/**'
       - 'cloudflare/workers/cliptown-sync/migrations/neon/**'
       - 'cloudflare/workers/cliptown-sync/test/neon-revision-postgres.mjs'
+      - 'cloudflare/workers/cliptown-sync/test/durable-retention-postgres.sql'
       - '.github/workflows/cliptown-neon-revision.yml'
 permissions:
   contents: read
@@ -37,3 +38,10 @@ jobs:
           node cloudflare/workers/cliptown-sync/test/neon-revision-postgres.mjs > "$RUNNER_TEMP/fence.sql"
           docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 < "$RUNNER_TEMP/fence.sql" | tee "$RUNNER_TEMP/fence.log"
           grep -F 'NEON_REVISION_SQL_PASS disposable_postgres_only' "$RUNNER_TEMP/fence.log"
+      - name: Exercise immutable-revision hold reference (not a migration)
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 < cloudflare/workers/cliptown-sync/test/durable-retention-postgres.sql | tee "$RUNNER_TEMP/hold.log"
+          grep -F 'DURABLE_HOLD_SQL_PASS disposable_reference_only' "$RUNNER_TEMP/hold.log"

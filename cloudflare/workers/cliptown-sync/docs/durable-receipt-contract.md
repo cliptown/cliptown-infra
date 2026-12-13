@@ -37,3 +37,16 @@ make these conditions true. The current application and CLI must not enable
 automatic storage-budget eviction from observation flags.
 
 Do not deploy this reference or create real signing keys as part of this PR.
+
+## Disposable database reference
+
+The temporary-table fixture `test/durable-retention-postgres.sql` separates
+immutable ciphertext revisions, current pointers, and exact revision holds.
+It exercises matching owner, revision, digest and byte extent, replacement,
+tombstoning, hold-protected collection and logical-clock expiry. All tables
+and trigger are temporary and rolled back. No retention table is installed
+by the actual Worker migration. The test is serialized; concurrent issuance,
+collection and account deletion still need a shared transaction protocol,
+least-privilege roles, authoritative time, bounded retained bytes, and actual
+restore/key recovery. A missing or expired commitment must not authorize
+automatic local deletion.
