@@ -1,0 +1,39 @@
+name: ClipTown disposable PostgreSQL revision fence
+on:
+  pull_request:
+    paths:
+      - 'cloudflare/workers/cliptown-sync/src/**'
+      - 'cloudflare/workers/cliptown-sync/migrations/neon/**'
+      - 'cloudflare/workers/cliptown-sync/test/neon-revision-postgres.mjs'
+      - '.github/workflows/cliptown-neon-revision.yml'
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable-test-only
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Execute exact Worker statements in disposable PostgreSQL
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          node cloudflare/workers/cliptown-sync/test/neon-revision-postgres.mjs > "$RUNNER_TEMP/fence.sql"
+          docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 < "$RUNNER_TEMP/fence.sql" | tee "$RUNNER_TEMP/fence.log"
+          grep -F 'NEON_REVISION_SQL_PASS disposable_postgres_only' "$RUNNER_TEMP/fence.log"
