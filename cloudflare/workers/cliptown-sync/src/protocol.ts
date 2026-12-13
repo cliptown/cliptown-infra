@@ -143,3 +143,15 @@ export function concat(parts: Uint8Array[]): Uint8Array {
   }
   return out;
 }
+
+/** Never publish a cursor past missing, inconsistent or concurrently replaced ciphertext. */
+export async function verifiedPullData(
+  data: Uint8Array | null, expectedBytes: number, expectedDigest: string,
+): Promise<Uint8Array> {
+  if (data === null || !Number.isSafeInteger(expectedBytes) || expectedBytes < 0 ||
+      expectedBytes > MAX_ITEM_BYTES || data.length !== expectedBytes ||
+      !sameHex(await sha256Hex(data), expectedDigest)) {
+    throw new HttpError(503, 'clip snapshot unavailable; retry from the same cursor');
+  }
+  return data;
+}

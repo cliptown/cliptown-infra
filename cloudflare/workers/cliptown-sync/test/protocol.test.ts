@@ -10,6 +10,7 @@ import {
   parseUpload,
   sameHex,
   sha256Hex,
+  verifiedPullData,
 } from '../src/protocol.ts';
 
 const bytes = (n: number) => new Uint8Array(n).map((_, i) => i % 251);
@@ -63,4 +64,17 @@ test('constant-time hex comparison', () => {
   assert.ok(sameHex('ab', 'ab'));
   assert.ok(!sameHex('ab', 'ac'));
   assert.ok(!sameHex('ab', 'abc'));
+});
+
+test('pull data is fail closed on absent, truncated or inconsistent snapshots', async () => {
+  const data = bytes(20);
+  const digest = await sha256Hex(data);
+  assert.equal(await verifiedPullData(data, data.length, digest), data);
+  const unavailable = (e: unknown) => e instanceof HttpError && e.status === 503;
+  await assert.rejects(verifiedPullData(null, data.length, digest), unavailable);
+  await assert.rejects(verifiedPullData(data.subarray(0, 19), data.length, digest), unavailable);
+  const replaced = data.slice();
+  replaced[0] ^= 1;
+  await assert.rejects(verifiedPullData(replaced, data.length, digest), unavailable);
+  await assert.rejects(verifiedPullData(data, -1, digest), unavailable);
 });

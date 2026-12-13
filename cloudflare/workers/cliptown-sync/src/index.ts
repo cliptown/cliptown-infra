@@ -12,6 +12,7 @@ import {
   parseVerify,
   sameHex,
   sha256Hex,
+  verifiedPullData,
   type UploadItem,
 } from './protocol.ts';
 
@@ -254,8 +255,9 @@ async function pull(env: Env, owner: string, after: number, limit: number) {
       continue;
     }
     if (items.length > 0 && bytes + row.ciphertext_bytes > MAX_PAGE_BYTES) break;
-    const data = await readChunks(env, owner, row.clip_id);
-    if (data === null) continue;
+    const data = await verifiedPullData(
+      await readChunks(env, owner, row.clip_id), row.ciphertext_bytes, row.ciphertext_sha256,
+    );
     bytes += data.length;
     items.push({
       id: row.clip_id,
