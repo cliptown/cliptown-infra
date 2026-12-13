@@ -1,0 +1,32 @@
+name: Transactional eviction fence (MODEL_ONLY)
+on:
+  pull_request:
+    paths:
+      - 'cloudflare/workers/cliptown-sync/formal/eviction-fence.smt2'
+      - '.github/workflows/cliptown-eviction-fence.yml'
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Replay exact model
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          model=cloudflare/workers/cliptown-sync/formal/eviction-fence.smt2
+          test "$(git hash-object --no-filters "$model")" = "$(git rev-parse "HEAD:$model")"
+          if ! command -v z3 >/dev/null; then sudo apt-get update && sudo apt-get install -y --no-install-recommends z3; fi
+          z3 --version
+          timeout 30 z3 -smt2 "$model" > "$RUNNER_TEMP/actual" 2> "$RUNNER_TEMP/stderr"
+          test ! -s "$RUNNER_TEMP/stderr"
+          { for i in {1..7}; do echo unsat; done; for i in {1..5}; do echo sat; done; } > "$RUNNER_TEMP/expected"
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
+          cat "$RUNNER_TEMP/actual"
